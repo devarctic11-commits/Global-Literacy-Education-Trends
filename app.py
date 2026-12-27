@@ -9,6 +9,7 @@ import pandas as pd
 import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
+from scipy.stats import gaussian_kde
 import streamlit as st
 
 # ------------------------------------------------------------------------------
@@ -181,15 +182,27 @@ PLOTLY_THEME = "plotly_dark"
 CHART_BG = "rgba(17, 24, 39, 0.4)"
 PAPER_BG = "rgba(11, 15, 25, 0)"
 
-def apply_chart_styling(fig):
-    fig.update_layout(
+def apply_chart_styling(fig, height=None, legend_bottom=True):
+    layout_kwargs = dict(
         template=PLOTLY_THEME,
         plot_bgcolor=CHART_BG,
         paper_bgcolor=PAPER_BG,
         font=dict(family="Outfit, Inter, sans-serif", color="#e2e8f0"),
-        margin=dict(l=20, r=20, t=40, b=20),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
+        margin=dict(l=40, r=30, t=70, b=85 if legend_bottom else 40),
+        title=dict(x=0.0, xanchor="left", y=0.96, yanchor="top", font=dict(size=16)),
     )
+    if legend_bottom:
+        layout_kwargs["legend"] = dict(
+            orientation="h",
+            yanchor="top",
+            y=-0.18,
+            xanchor="center",
+            x=0.5,
+            title_text="",
+        )
+    if height is not None:
+        layout_kwargs["height"] = height
+    fig.update_layout(**layout_kwargs)
     return fig
 
 
@@ -706,142 +719,452 @@ elif app_mode == "📊 Exploratory Data Analysis (EDA)":
         <p class='section-subtitle'>Univariate, bivariate, and multi-variable analytical patterns across education and economic health</p>
     </div>
     """, unsafe_allow_html=True)
-    
+
+    EDA_VARIABLES = [
+        ("adult_literacy_rate", "Adult Literacy Rate (%)"),
+        ("youth_literacy_avg", "Youth Literacy Average (%)"),
+        ("avg_years_schooling", "Average Years of Schooling"),
+        ("gdp_per_capita", "GDP per Capita (USD)"),
+        ("literacy_gender_gap", "Youth Literacy Gender Gap (Points)"),
+        ("education_index", "Composite Education Index"),
+        ("illiteracy_rate", "Illiteracy Rate (%)"),
+    ]
+    VAR_LABEL_MAP = dict(EDA_VARIABLES)
+
+    # Interactive EDA Filters
+    with st.expander("🔍 EDA Data Filters", expanded=True):
+        f1, f2, f3, f4 = st.columns([1.2, 1.3, 1.3, 0.8])
+        with f1:
+            year_min, year_max = int(df_master["year"].min()), int(df_master["year"].max())
+            eda_year_range = st.slider(
+                "Year Range:",
+                min_value=year_min,
+                max_value=year_max,
+                value=(max(year_min, 2000), year_max),
+                key="eda_year_range",
+            )
+        with f2:
+            all_regions_eda = sorted(df_master["region"].dropna().unique().tolist())
+            default_regions = (
+                [selected_region]
+                if selected_region != "All Continents" and selected_region in all_regions_eda
+                else all_regions_eda
+            )
+            eda_regions = st.multiselect(
+                "Continents / Regions:",
+                options=all_regions_eda,
+                default=default_regions,
+                key="eda_regions",
+            )
+        with f3:
+            country_pool = sorted(
+                df_master[df_master["region"].isin(eda_regions)]["country"].dropna().unique().tolist()
+                if eda_regions
+                else df_master["country"].dropna().unique().tolist()
+            )
+            eda_countries = st.multiselect(
+                "Filter Specific Countries (optional):",
+                options=country_pool,
+                default=[],
+                key="eda_countries",
+            )
+        with f4:
+            use_benchmark_only = st.checkbox(
+                f"Benchmark Year ({selected_year}) Only",
+                value=False,
+                key="eda_bench_only",
+            )
+
+    df_eda = df_master.copy()
+    if use_benchmark_only:
+        df_eda = df_eda[df_eda["year"] == selected_year]
+    else:
+        df_eda = df_eda[(df_eda["year"] >= eda_year_range[0]) & (df_eda["year"] <= eda_year_range[1])]
+    if eda_regions:
+        df_eda = df_eda[df_eda["region"].isin(eda_regions)]
+    if eda_countries:
+        df_eda = df_eda[df_eda["country"].isin(eda_countries)]
+
+    st.caption(
+        f"Showing **{len(df_eda):,}** records across **{df_eda['country'].nunique():,}** countries "
+        f"and **{df_eda['region'].nunique()}** regions."
+    )
+
+    if df_eda.empty:
+        st.warning("No records match the current filter selection. Adjust the filters above.")
+        st.stop()
+
     eda_tab1, eda_tab2, eda_tab3, eda_tab4 = st.tabs([
         "📈 Univariate Distributions",
-        "🔬 Bivariate & Regressions",
-        "🔥 Correlation Heatmap",
-        "⚖️ Gender Disparity Deep-Dive"
+        "🔬 Bivariate Relationships",
+        "🔥 Multivariate (Heatmap & Pair Plot)",
+        "⚖️ Gender Disparity Deep-Dive",
     ])
-    
-    # Univariate Tab
+
+    # 1. Univariate Tab (Histogram, Box, Bar, KDE, Violin)
     with eda_tab1:
         st.subheader("Univariate Distribution Explorer")
-        metric_u = st.selectbox(
-            "Select Variable to Analyze:",
-            [
-                ("adult_literacy_rate", "Adult Literacy Rate (%)"),
-                ("youth_literacy_avg", "Youth Literacy Average (%)"),
-                ("avg_years_schooling", "Average Years of Schooling"),
-                ("gdp_per_capita", "GDP per Capita (USD)"),
-                ("literacy_gender_gap", "Youth Literacy Gender Gap (Points)"),
-                ("education_index", "Composite Education Index")
-            ],
-            format_func=lambda x: x[1]
-        )
-        col_u, name_u = metric_u
-        
-        series = df_master[col_u].dropna()
-        u1, u2 = st.columns([1.2, 0.8])
-        
-        with u1:
-            fig_hist = px.histogram(
-                df_master.dropna(subset=[col_u]),
-                x=col_u,
-                color="region",
-                marginal="box",
-                nbins=40,
-                title=f"Distribution of {name_u}",
-                opacity=0.8
+        uc1, uc2 = st.columns([1, 1.4])
+        with uc1:
+            metric_u = st.selectbox(
+                "Select Variable to Analyze:",
+                EDA_VARIABLES,
+                format_func=lambda x: x[1],
+                key="uni_var",
             )
-            apply_chart_styling(fig_hist)
-            st.plotly_chart(fig_hist, use_container_width=True)
-            
-        with u2:
-            st.markdown(f"#### Summary Statistics: {name_u}")
-            stats_df = pd.DataFrame({
-                "Statistic": ["Count", "Mean", "Std Dev", "Min", "25% Q1", "Median (50%)", "75% Q3", "Max", "Skewness"],
-                "Value": [
-                    f"{len(series):,}",
-                    f"{series.mean():.2f}",
-                    f"{series.std():.2f}",
-                    f"{series.min():.2f}",
-                    f"{series.quantile(0.25):.2f}",
-                    f"{series.median():.2f}",
-                    f"{series.quantile(0.75):.2f}",
-                    f"{series.max():.2f}",
-                    f"{series.skew():.2f}"
-                ]
-            })
-            st.dataframe(stats_df, use_container_width=True, hide_index=True)
-            
-    # Bivariate Tab
-    with eda_tab2:
-        st.subheader("Bivariate Relationships & Trendlines")
-        b1, b2 = st.columns([1, 1])
-        
-        with b1:
-            log_gdp = st.checkbox("Logarithmic GDP Scale", value=True)
-            filtered_bi = df_master.dropna(subset=["gdp_per_capita", "adult_literacy_rate"])
-            fig_bi1 = px.scatter(
-                filtered_bi,
-                x="gdp_per_capita",
-                y="adult_literacy_rate",
-                color="region",
-                hover_name="country",
-                trendline="ols",
-                log_x=log_gdp,
-                title="Adult Literacy Rate vs GDP per Capita"
+        with uc2:
+            uni_charts = st.multiselect(
+                "Select Univariate Chart Types:",
+                ["Histogram", "Box", "Bar", "KDE", "Violin"],
+                default=["Histogram", "Box"],
+                key="uni_charts",
             )
-            apply_chart_styling(fig_bi1)
-            st.plotly_chart(fig_bi1, use_container_width=True)
-            
-        with b2:
-            filtered_bi2 = df_master.dropna(subset=["avg_years_schooling", "adult_literacy_rate"])
-            fig_bi2 = px.scatter(
-                filtered_bi2,
-                x="avg_years_schooling",
-                y="adult_literacy_rate",
-                color="region",
-                hover_name="country",
-                trendline="ols",
-                title="Schooling Duration vs Adult Literacy Rate"
-            )
-            apply_chart_styling(fig_bi2)
-            st.plotly_chart(fig_bi2, use_container_width=True)
 
-    # Correlation Heatmap Tab
+        col_u, name_u = metric_u
+        df_u = df_eda.dropna(subset=[col_u, "region"])
+        series = df_u[col_u]
+
+        if series.empty:
+            st.info(f"No non-null data available for {name_u} under the current filters.")
+        else:
+            u_left, u_right = st.columns([1.35, 0.65])
+            with u_left:
+                if not uni_charts:
+                    st.info("Select at least one chart type above to display.")
+                for chart_type in uni_charts:
+                    if chart_type == "Histogram":
+                        fig = px.histogram(
+                            df_u,
+                            x=col_u,
+                            color="region",
+                            barmode="overlay",
+                            nbins=40,
+                            opacity=0.72,
+                            title=f"Histogram: {name_u}",
+                        )
+                        apply_chart_styling(fig, height=430)
+                        st.plotly_chart(fig, use_container_width=True)
+
+                    elif chart_type == "Box":
+                        fig = px.box(
+                            df_u,
+                            x="region",
+                            y=col_u,
+                            color="region",
+                            points="outliers",
+                            title=f"Box Plot by Region: {name_u}",
+                        )
+                        apply_chart_styling(fig, height=430)
+                        st.plotly_chart(fig, use_container_width=True)
+
+                    elif chart_type == "Bar":
+                        reg_bar = (
+                            df_u.groupby("region", as_index=False)[col_u]
+                            .mean()
+                            .sort_values(col_u, ascending=False)
+                        )
+                        fig = px.bar(
+                            reg_bar,
+                            x="region",
+                            y=col_u,
+                            color="region",
+                            text_auto=".2f",
+                            title=f"Regional Average (Bar): {name_u}",
+                        )
+                        apply_chart_styling(fig, height=430)
+                        st.plotly_chart(fig, use_container_width=True)
+
+                    elif chart_type == "KDE":
+                        fig = go.Figure()
+                        x_min, x_max = float(series.min()), float(series.max())
+                        x_grid = np.linspace(x_min, x_max, 250)
+                        palette = px.colors.qualitative.Plotly
+                        for idx, (reg, grp) in enumerate(df_u.groupby("region")):
+                            vals = grp[col_u].dropna().values
+                            if len(vals) >= 3 and np.std(vals) > 1e-9:
+                                kde = gaussian_kde(vals)
+                                fig.add_trace(
+                                    go.Scatter(
+                                        x=x_grid,
+                                        y=kde(x_grid),
+                                        mode="lines",
+                                        name=str(reg),
+                                        fill="tozeroy",
+                                        line=dict(width=2, color=palette[idx % len(palette)]),
+                                        opacity=0.65,
+                                    )
+                                )
+                        fig.update_layout(
+                            title=f"Kernel Density Estimate (KDE): {name_u}",
+                            xaxis_title=name_u,
+                            yaxis_title="Density",
+                        )
+                        apply_chart_styling(fig, height=430)
+                        st.plotly_chart(fig, use_container_width=True)
+
+                    elif chart_type == "Violin":
+                        fig = px.violin(
+                            df_u,
+                            x="region",
+                            y=col_u,
+                            color="region",
+                            box=True,
+                            points="outliers",
+                            title=f"Violin Plot by Region: {name_u}",
+                        )
+                        apply_chart_styling(fig, height=430)
+                        st.plotly_chart(fig, use_container_width=True)
+
+            with u_right:
+                st.markdown(f"#### Summary Statistics: {name_u}")
+                stats_df = pd.DataFrame({
+                    "Statistic": ["Count", "Mean", "Std Dev", "Min", "25% Q1", "Median (50%)", "75% Q3", "Max", "Skewness"],
+                    "Value": [
+                        f"{len(series):,}",
+                        f"{series.mean():.2f}",
+                        f"{series.std():.2f}",
+                        f"{series.min():.2f}",
+                        f"{series.quantile(0.25):.2f}",
+                        f"{series.median():.2f}",
+                        f"{series.quantile(0.75):.2f}",
+                        f"{series.max():.2f}",
+                        f"{series.skew():.2f}",
+                    ],
+                })
+                st.dataframe(stats_df, use_container_width=True, hide_index=True)
+
+    # 2. Bivariate Tab (Scatter, Line, Grouped Bar, Box)
+    with eda_tab2:
+        st.subheader("Bivariate Relationships & Multi-Chart Explorer")
+        bc1, bc2, bc3 = st.columns([1, 1, 1.3])
+        with bc1:
+            x_var = st.selectbox(
+                "X-Axis Variable:",
+                EDA_VARIABLES,
+                index=3,
+                format_func=lambda x: x[1],
+                key="bi_x",
+            )
+        with bc2:
+            y_var = st.selectbox(
+                "Y-Axis Variable:",
+                EDA_VARIABLES,
+                index=0,
+                format_func=lambda x: x[1],
+                key="bi_y",
+            )
+        with bc3:
+            bi_charts = st.multiselect(
+                "Select Bivariate Chart Types:",
+                ["Scatter", "Line", "Grouped Bar", "Box"],
+                default=["Scatter", "Line"],
+                key="bi_charts",
+            )
+
+        scale_c1, scale_c2 = st.columns(2)
+        with scale_c1:
+            log_x = st.checkbox("Logarithmic X-Axis", value=(x_var[0] == "gdp_per_capita"), key="bi_log_x")
+        with scale_c2:
+            log_y = st.checkbox("Logarithmic Y-Axis", value=False, key="bi_log_y")
+
+        x_col, x_name = x_var
+        y_col, y_name = y_var
+        df_bi = df_eda.dropna(subset=[x_col, y_col, "region"]).copy()
+        if log_x:
+            df_bi = df_bi[df_bi[x_col] > 0]
+        if log_y:
+            df_bi = df_bi[df_bi[y_col] > 0]
+
+        if df_bi.empty:
+            st.info("No valid records available for this variable pair.")
+        elif not bi_charts:
+            st.info("Select at least one chart type above to display.")
+        else:
+            for idx in range(0, len(bi_charts), 2):
+                cols_bi = st.columns(2)
+                for col_slot, chart_type in zip(cols_bi, bi_charts[idx : idx + 2]):
+                    with col_slot:
+                        if chart_type == "Scatter":
+                            fig = px.scatter(
+                                df_bi,
+                                x=x_col,
+                                y=y_col,
+                                color="region",
+                                hover_name="country",
+                                trendline="ols",
+                                log_x=log_x,
+                                log_y=log_y,
+                                title=f"Scatter: {y_name} vs {x_name}",
+                            )
+                            apply_chart_styling(fig, height=450)
+                            st.plotly_chart(fig, use_container_width=True)
+
+                        elif chart_type == "Line":
+                            line_df = (
+                                df_bi.groupby(["year", "region"], as_index=False)[y_col]
+                                .mean()
+                                .sort_values("year")
+                            )
+                            fig = px.line(
+                                line_df,
+                                x="year",
+                                y=y_col,
+                                color="region",
+                                markers=True,
+                                log_y=log_y,
+                                title=f"Line Trend Over Time: {y_name} by Region",
+                            )
+                            apply_chart_styling(fig, height=450)
+                            st.plotly_chart(fig, use_container_width=True)
+
+                        elif chart_type == "Grouped Bar":
+                            df_bi_grp = df_bi.copy()
+                            try:
+                                df_bi_grp["x_tier"] = pd.qcut(
+                                    df_bi_grp[x_col],
+                                    q=3,
+                                    labels=["Low", "Medium", "High"],
+                                    duplicates="drop",
+                                )
+                                grp_df = (
+                                    df_bi_grp.groupby(["region", "x_tier"], observed=True, as_index=False)[y_col]
+                                    .mean()
+                                )
+                                fig = px.bar(
+                                    grp_df,
+                                    x="region",
+                                    y=y_col,
+                                    color="x_tier",
+                                    barmode="group",
+                                    title=f"Grouped Bar: Mean {y_name} by Region & {x_name} Tier",
+                                )
+                            except ValueError:
+                                grp_df = df_bi_grp.groupby("region", as_index=False)[[x_col, y_col]].mean()
+                                fig = px.bar(
+                                    grp_df,
+                                    x="region",
+                                    y=y_col,
+                                    color="region",
+                                    barmode="group",
+                                    title=f"Grouped Bar: Mean {y_name} by Region",
+                                )
+                            apply_chart_styling(fig, height=450)
+                            st.plotly_chart(fig, use_container_width=True)
+
+                        elif chart_type == "Box":
+                            df_bi_box = df_bi.copy()
+                            try:
+                                df_bi_box["x_tier"] = pd.qcut(
+                                    df_bi_box[x_col],
+                                    q=4,
+                                    labels=["Q1 (Lowest)", "Q2", "Q3", "Q4 (Highest)"],
+                                    duplicates="drop",
+                                )
+                                fig = px.box(
+                                    df_bi_box,
+                                    x="x_tier",
+                                    y=y_col,
+                                    color="region",
+                                    title=f"Box Plot: {y_name} Across {x_name} Quartiles",
+                                )
+                            except ValueError:
+                                fig = px.box(
+                                    df_bi_box,
+                                    x="region",
+                                    y=y_col,
+                                    color="region",
+                                    title=f"Box Plot: {y_name} by Region",
+                                )
+                            apply_chart_styling(fig, height=450)
+                            st.plotly_chart(fig, use_container_width=True)
+
+    # 3. Multivariate Tab (Heatmap & Pair Plot)
     with eda_tab3:
-        st.subheader("Inter-Indicator Correlation Heatmap")
-        corr_fields = [
-            "adult_literacy_rate", "youth_literacy_avg", "literacy_gender_gap",
-            "gdp_per_capita", "avg_years_schooling", "education_index", "illiteracy_rate"
-        ]
-        corr_data = df_master[corr_fields].dropna().corr()
-        
-        fig_heat = px.imshow(
-            corr_data,
-            text_auto=".2f",
-            color_continuous_scale="RdBu_r",
-            aspect="auto",
-            title="Correlation Matrix Across Core Indicators"
-        )
-        apply_chart_styling(fig_heat)
-        st.plotly_chart(fig_heat, use_container_width=True)
-        
+        st.subheader("Multivariate Analysis: Correlation Heatmap & Pair Plot")
+        mc1, mc2 = st.columns([1.4, 1])
+        with mc1:
+            multi_vars = st.multiselect(
+                "Select Indicators for Multivariate Analysis:",
+                options=[v[0] for v in EDA_VARIABLES],
+                default=[
+                    "adult_literacy_rate",
+                    "youth_literacy_avg",
+                    "literacy_gender_gap",
+                    "gdp_per_capita",
+                    "avg_years_schooling",
+                    "education_index",
+                ],
+                format_func=lambda c: VAR_LABEL_MAP.get(c, c),
+                key="multi_vars",
+            )
+        with mc2:
+            multi_charts = st.multiselect(
+                "Select Multivariate Chart Types:",
+                ["Heatmap", "Pair Plot"],
+                default=["Heatmap", "Pair Plot"],
+                key="multi_charts",
+            )
+
+        if len(multi_vars) < 2:
+            st.warning("Select at least 2 variables for multivariate analysis.")
+        elif not multi_charts:
+            st.info("Select at least one chart type above to display.")
+        else:
+            df_multi = df_eda[multi_vars + ["region"]].dropna()
+            if "Heatmap" in multi_charts:
+                corr_data = df_multi[multi_vars].corr()
+                fig_heat = px.imshow(
+                    corr_data,
+                    text_auto=".2f",
+                    color_continuous_scale="RdBu_r",
+                    zmin=-1,
+                    zmax=1,
+                    aspect="auto",
+                    title="Correlation Matrix Across Selected Indicators",
+                )
+                apply_chart_styling(fig_heat, height=520, legend_bottom=False)
+                st.plotly_chart(fig_heat, use_container_width=True)
+
+            if "Pair Plot" in multi_charts:
+                pair_vars = multi_vars[:5] if len(multi_vars) > 5 else multi_vars
+                if len(multi_vars) > 5:
+                    st.caption("Pair Plot displays up to the first 5 selected indicators for readability.")
+                sample_pair = df_multi.sample(n=min(1200, len(df_multi)), random_state=42)
+                fig_pair = px.scatter_matrix(
+                    sample_pair,
+                    dimensions=pair_vars,
+                    color="region",
+                    labels=VAR_LABEL_MAP,
+                    title="Multivariate Pair Plot (Scatter Matrix by Region)",
+                    opacity=0.65,
+                )
+                fig_pair.update_traces(diagonal_visible=False, marker=dict(size=4))
+                apply_chart_styling(fig_pair, height=720)
+                st.plotly_chart(fig_pair, use_container_width=True)
+
         st.markdown("""
         **Analytical Observations:**
-        - **Strong Positive Correlation (r ≈ 0.82):** Average years of schooling is the strongest structural predictor of adult literacy.
-        - **Log-Linear Income Elasticity (r ≈ 0.58):** GDP per capita exhibits strong positive returns up to approximately $15,000, after which literacy reaches near-universal saturation.
-        - **Negative Gender Disparity (r ≈ -0.65):** Higher overall literacy is heavily correlated with near-zero male-female literacy gaps.
+        - **Strong Positive Correlation:** Average years of schooling is the strongest structural predictor of adult literacy.
+        - **Log-Linear Income Elasticity:** GDP per capita exhibits strong positive returns up to approximately $15,000, after which literacy reaches near-universal saturation.
+        - **Negative Gender Disparity:** Higher overall literacy is strongly correlated with near-zero male-female literacy gaps.
         """)
 
-    # Gender Disparity Tab
+    # 4. Gender Disparity Tab
     with eda_tab4:
         st.subheader("Gender Parity in Youth Literacy")
-        df_gender = df_master.dropna(subset=["literacy_gender_gap", "region", "year"])
-        
+        df_gender = df_eda.dropna(subset=["literacy_gender_gap", "region", "year"])
+
         fig_gen = px.box(
             df_gender,
             x="region",
             y="literacy_gender_gap",
             color="region",
-            title="Youth Literacy Gender Gap by Continent (Male % - Female %)"
+            title="Youth Literacy Gender Gap by Continent (Male % - Female %)",
         )
         fig_gen.add_hline(y=0, line_dash="dash", line_color="#10b981", annotation_text="Gender Parity (0 gap)")
-        apply_chart_styling(fig_gen)
+        apply_chart_styling(fig_gen, height=480)
         st.plotly_chart(fig_gen, use_container_width=True)
-        
+
         st.info("💡 **Key Takeaway:** A positive gap indicates higher male literacy than female literacy. Developing African and Asian regions exhibit positive gaps, while Latin America and Europe demonstrate slight female advantages.")
 
 
